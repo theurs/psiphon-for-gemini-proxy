@@ -1,0 +1,92 @@
+name: Build psiphon-tunnel-core
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "17 3 * * 1" # каждый понедельник в 03:17 UTC
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/build.yml"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      UPSTREAM_REPO: https://github.com/Psiphon-Labs/psiphon-tunnel-core.git
+      UPSTREAM_BRANCH: staging-client
+
+    steps:
+      - name: Check upstream commit
+        id: check
+        run: |
+          UPSTREAM_SHA="$(git ls-remote "$UPSTREAM_REPO" "refs/heads/$UPSTREAM_BRANCH" | awk '{print $1}')"
+          echo "sha=$UPSTREAM_SHA" >> "$GITHUB_OUTPUT"
+          PREV_BODY="$(gh release view latest --repo "$GITHUB_REPOSITORY" --json body -q .body 2>/dev/null || true)"
+          if [[ "${{ github.event_name }}" == "schedule" && "$PREV_BODY" == *"upstream:${UPSTREAM_SHA}"* ]]; then
+            echo "Upstream unchanged ($UPSTREAM_SHA), skipping."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Setup Go
+        if: steps.check.outputs.skip != 'true'
+        uses: actions/setup-go@v5
+        with:
+          go-version: "stable"
+          cache: false
+
+      - name: Clone Psiphon upstream
+        if: steps.check.outputs.skip != 'true'
+        run: |
+          git clone --branch "$UPSTREAM_BRANCH" --depth 1 "$UPSTREAM_REPO" psiphon-src
+
+      - name: Build static binaries (amd64 & arm64)
+        if: steps.check.outputs.skip != 'true'
+        run: |
+          mkdir -p dist
+          cd psiphon-src
+          GOTOOLCHAIN=auto CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build \
+            -trimpath -ldflags="-s -w" \
+            -o ../dist/psiphon-tunnel-core-amd64 \
+            ./ConsoleClient
+          GOTOOLCHAIN=auto CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build \
+            -trimpath -ldflags="-s -w" \
+            -o ../dist/psiphon-tunnel-core-arm64 \
+            ./ConsoleClient
+
+      - name: Smoke test amd64 binary
+        if: steps.check.outputs.skip != 'true'
+        run: |
+          chmod +x dist/psiphon-tunnel-core-amd64 dist/psiphon-tunnel-core-arm64
+          ./dist/psiphon-tunnel-core-amd64 -version
+
+      - name: Generate SHA256SUMS
+        if: steps.check.outputs.skip != 'true'
+        run: |
+          cd dist
+          sha256sum psiphon-tunnel-core-amd64 psiphon-tunnel-core-arm64 > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Publish GitHub Release (latest)
+        if: steps.check.outputs.skip != 'true'
+        run: |
+          BUILD_DATE="$(date -u '+%Y-%m-%d %H:%M UTC')"
+          NOTES="$(printf 'Автоматическая сборка из `%s` (`%s`).\n\n- Дата: %s\n- upstream:%s\n' \
+            "$UPSTREAM_REPO" "$UPSTREAM_BRANCH" "$BUILD_DATE" "${{ steps.check.outputs.sha }}")"
+
+          if gh release view latest --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload latest dist/* --repo "$GITHUB_REPOSITORY" --clobber
+            gh release edit latest --repo "$GITHUB_REPOSITORY" --notes "$NOTES" --latest
+          else
+            gh release create latest dist/* \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "psiphon-tunnel-core (latest)" \
+              --notes "$NOTES" \
+              --latest
+          fi
